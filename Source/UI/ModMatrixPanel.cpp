@@ -139,7 +139,8 @@ ModMatrixPanel::ModMatrixPanel (EditorContext& c) : GlassPanel ("MODULATION MATR
         chip->onClick = [this, s]
         {
             ctx.proc.modMatrix.add (s, -1, 0.5f, defaultBipolar (s));
-            juce::MessageManager::callAsync ([sp = juce::Component::SafePointer<ModMatrixPanel> (this)]
+            juce::Component::SafePointer<ModMatrixPanel> sp (this);   // named first: MSVC rejects it in a nested init-capture
+            juce::MessageManager::callAsync ([sp]
             {
                 if (sp != nullptr)
                 {

@@ -112,7 +112,7 @@ namespace
             if (id == (int) juce::ByteOrder::littleEndianInt ("clm "))
             {
                 juce::MemoryBlock mb;
-                in.readIntoMemoryBlock (mb, (ssize_t) juce::jmin<juce::uint32> (size, 256));
+                in.readIntoMemoryBlock (mb, (size_t) juce::jmin<juce::uint32> (size, 256));
                 const auto text = mb.toString();
                 if (text.startsWith ("<!>"))
                     return text.substring (3).getIntValue();
