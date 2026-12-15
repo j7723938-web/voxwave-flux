@@ -1,0 +1,89 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-latest
+            configure: -G Xcode "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+          - name: Windows
+            os: windows-latest
+            configure: -A x64
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Configure
+        run: cmake -B build ${{ matrix.configure }}
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir staging
+          cp -R "build/VoxWaveFlux_artefacts/Release/VST3/VoxWave Flux.vst3" staging/
+          cp -R "build/VoxWaveFlux_artefacts/Release/AU/VoxWave Flux.component" staging/
+          # Ad-hoc signature only: Apple Silicon refuses to load unsigned code
+          codesign --force --sign - "staging/VoxWave Flux.vst3" "staging/VoxWave Flux.component"
+          lipo "staging/VoxWave Flux.component/Contents/MacOS/VoxWave Flux" -verify_arch arm64 x86_64
+          ditto -c -k staging VoxWave-Flux-macOS.zip
+
+      - name: Validate Audio Unit
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R "staging/VoxWave Flux.component" ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          auval -v aumu Vflx Vxwv
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path "build/VoxWaveFlux_artefacts/Release/VST3/VoxWave Flux.vst3" -DestinationPath VoxWave-Flux-Windows.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: VoxWave-Flux-${{ matrix.name }}
+          path: VoxWave-Flux-${{ matrix.name }}.zip
+          if-no-files-found: error
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" VoxWave-Flux-macOS.zip VoxWave-Flux-Windows.zip --verify-tag --generate-notes --title "VoxWave Flux $GITHUB_REF_NAME"
