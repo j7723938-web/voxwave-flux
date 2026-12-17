@@ -1,17 +1,14 @@
 #pragma once
 
-#include <juce_audio_utils/juce_audio_utils.h>
 #include "PluginProcessor.h"
-#include "UI/Widgets.h"
-#include "UI/OscillatorPanel.h"
-#include "UI/FilterPanel.h"
-#include "UI/ModulatorPanels.h"
-#include "UI/ModMatrixPanel.h"
-#include "UI/EffectsPanel.h"
-#include "UI/PresetBrowser.h"
-#include "UI/LookAndFeel/ThemeToggle.h"
+#include "Presets/PresetLibrary.h"
+#include "UI/EngineControls.h"
+#include "UI/Panels.h"
+#include "UI/WavetableView.h"
+#include "UI/ModMatrix.h"
+#include "UI/EffectsRack.h"
 
-/** Preferences shared by all instances (theme, glass amount, window size). */
+/** Preferences shared by all instances (theme, window size). */
 struct FluxUserSettings
 {
     FluxUserSettings();
@@ -31,43 +28,21 @@ public:
 private:
     void timerCallback() override;
     juce::String text;
-    double shownAt = 0;
-    float alpha = 0;
+    double shownAt = 0.0;
+    float alpha = 0.0f;
 };
 
-/** The SYNTH page: oscillators, filters, voice, envelopes, LFOs and a keyboard. */
-class SynthPage final : public juce::Component, private juce::MidiKeyboardState::Listener
+//==============================================================================
+/** The whole interface at its design size (8 px grid); the editor scales it.
+
+      header:  preset bar | VOXWAVE FLUX logo | theme
+      row 1:   OSC 1-3 | wavetable display | FILTER 1-2
+      row 2:   ENVELOPE | LFO | MATRIX / EFFECTS
+      status:  macros, voices, CPU, glide, polyphony, volume */
+class FluxView final : public juce::Component, public juce::FileDragAndDropTarget, private juce::Timer
 {
 public:
-    explicit SynthPage (EditorContext&);
-    ~SynthPage() override;
-    void resized() override;
-    void update();
-    juce::MidiKeyboardComponent& getKeyboard() { return keyboard; }
-
-private:
-    void handleNoteOn (juce::MidiKeyboardState*, int, int note, float) override  { ctx.proc.addUiNote (note, true); }
-    void handleNoteOff (juce::MidiKeyboardState*, int, int note, float) override { ctx.proc.addUiNote (note, false); }
-
-    EditorContext& ctx;
-    OscillatorPanel oscA, oscB;
-    CompactOscillatorPanel oscC;
-    SubPanel sub;
-    NoisePanel noise;
-    FilterPanel filterA, filterB;
-    VoicePanel voice;
-    EnvelopePanel envelopes;
-    LfoPanel lfos;
-    juce::MidiKeyboardState keyboardState;
-    juce::MidiKeyboardComponent keyboard { keyboardState, juce::MidiKeyboardComponent::horizontalKeyboard };
-};
-
-/** The whole interface at its design size; the editor scales it to the window. */
-class FluxView final : public juce::Component, public juce::DragAndDropContainer,
-                       public juce::FileDragAndDropTarget, private juce::Timer
-{
-public:
-    static constexpr int designWidth = 1100, designHeight = 768;
+    static constexpr int designWidth = 1120, designHeight = 720;
 
     explicit FluxView (FluxProcessor&);
     ~FluxView() override;
@@ -78,77 +53,81 @@ public:
     bool isInterestedInFileDrag (const juce::StringArray&) override;
     void filesDropped (const juce::StringArray&, int, int) override;
 
-    std::function<void (float)> onScaleChosen;
+    std::function<void (const VoxWaveTheme&)> onThemeChanged;
+    void applyTheme();
 
 private:
-    enum Page { pageSynth, pageMatrix, pageFx };
-
     void timerCallback() override;
-    void showPage (int);
-    void applyTheme();
-    bool isLightMode() const;
-    float glassAmount() const;
-    void showSettingsMenu();
-    void renameMacro (int);
-    void refreshAfterPatchChange();
 
-    void loadEntry (const PresetEntry&);
-    void loadFile (const juce::File&);
-    void loadPatch (const Patch&, const juce::String& source);
+    bool isLightMode() const;
+    void selectOscillator (int);
+    void showWavetableMenu (int osc);
+    void loadWavetableFile (int osc, const juce::File&);
+    void showRightPage (int page);
+
+    void refreshPresetList();
+    void presetSelected();
     void stepPreset (int delta);
+    void loadFromFile();
+    void loadFile (const juce::File&);
     void savePreset();
-    void importPreset();
-    void showImportLog();
-    void showToast (const juce::String& s) { toast.show (s); }
+    void afterLoad (const juce::String& source);
 
     FluxProcessor& proc;
     juce::SharedResourcePointer<FluxUserSettings> settings;
     VoxWaveLookAndFeel lookAndFeel;
-    EditorContext ctx;
+    UiContext ctx;
 
-    // top bar
-    PillButton prevButton { "<" }, nextButton { ">" }, presetButton { "Init" }, saveButton { "SAVE" }, logButton { "!" };
-    std::array<std::unique_ptr<ModSourceChip>, numMacros> macroChips;
-    std::array<std::unique_ptr<FluxKnob>, numMacros> macroKnobs;
-    PillButton synthTab { "SYNTH" }, matrixTab { "MATRIX" }, fxTab { "FX" };
+    voxwave::GlassLogo logo { "Flux" };
+    voxwave::GlassPresetBar presetBar;
+    juce::ComboBox& presetBox = presetBar.presetBox;
     ThemeToggle themeButton;
-    PillButton settingsButton { "..." };
-    FluxKnob masterVolume;
+    voxwave::GlassButton logButton { "!", 8.0f };
 
-    // pages
-    SynthPage synthPage;
-    ModMatrixPanel matrixPanel;
-    EffectsPanel effectsPanel;
-    int page = pageSynth;
+    std::array<std::unique_ptr<OscillatorPanel>, vital::kNumOscillators> oscPanels;
+    voxwave::GlassPanel tablePanel;
+    TabStrip oscTabs { "OSC", vital::kNumOscillators };
+    WavetableView wavetable;
+    std::array<std::unique_ptr<FilterPanel>, 2> filterPanels;
 
-    PresetBrowser browser;
+    EnvelopePanel envelopes;
+    LfoPanel lfos;
+    voxwave::GlassPanel rightPanel;
+    voxwave::GlassButton matrixTab { "MATRIX", 6.0f }, effectsTab { "EFFECTS", 6.0f };
+    ModMatrix matrix;
+    EffectsRack effects;
+
+    voxwave::GlassPanel statusPanel;
+    std::array<std::unique_ptr<EngineKnob>, vital::kNumMacros> macros;
+    EngineKnob glide, polyphony, volume;
+    juce::Rectangle<int> statusText;
+
     Toast toast;
     juce::TooltipWindow tooltipWindow { this, 700 };
     std::unique_ptr<juce::FileChooser> chooser;
 
-    juce::StringArray lastImportLog;
-    juce::String lastImportSource;
-    int shownPatchVersion = -1, shownStructureVersion = -1;
-    float meterLevel = 0;
-    juce::Rectangle<int> topBar, meterArea, logoArea;
-
+    std::vector<PresetEntry> presets;
+    int shownStateVersion = -1, statusCounter = 0, selectedOsc = 0, rightPage = 0;
+    juce::String statusLine;
     LinearAnimation themeBlend { 200.0 };
-    float shownGlass = -1;
-    juce::Image background;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (FluxView)
 };
 }
 
+//==============================================================================
 class FluxEditor final : public juce::AudioProcessorEditor
 {
 public:
     explicit FluxEditor (FluxProcessor&);
     ~FluxEditor() override;
+
+    void paint (juce::Graphics&) override;
     void resized() override;
 
 private:
     juce::SharedResourcePointer<FluxUserSettings> settings;
+    voxwave::LiquidGlass glass;
     flux::ui::FluxView view;
     bool rememberSize = false;
 

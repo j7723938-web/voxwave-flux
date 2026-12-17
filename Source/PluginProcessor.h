@@ -1,24 +1,42 @@
 #pragma once
 
-#include <juce_audio_processors/juce_audio_processors.h>
-#include <juce_audio_devices/juce_audio_devices.h>
-#include "Params.h"
-#include "DSP/VoiceManager.h"
-#include "DSP/EffectsChain.h"
-#include "Presets/FluxPreset.h"
+// The synthesis engine is the open-source Vital engine (GPLv3), vendored in
+// third_party/vital. Its headers pull in "JuceHeader.h" (our shim).
+#include "synth_base.h"
+#include "value_bridge.h"
 
-/** VoxWave Flux: wavetable synthesizer.
+#include "Presets/PresetMeta.h"
 
-    Threads: everything that isn't a parameter (modulation routings, LFO shapes,
-    wavetables, sample, FX order) is edited on the message thread through this class
-    and handed to the audio thread with a try-lock, so processBlock never waits. */
-class FluxProcessor final : public juce::AudioProcessor, private juce::Timer
+/** VoxWave Flux: wavetable synthesizer on the Vital engine.
+
+    The processor is Vital's SynthBase (engine, wavetables, modulation bank,
+    preset state) plus a juce::AudioProcessor with one host parameter per engine
+    control (ValueBridge), the same structure as Vital's own plugin.
+
+    Threads:
+      - processBlock never takes a lock. Engine controls are vital::Value objects
+        (single floats written by the UI / host, read by the engine); modulation
+        changes travel through SynthBase's lock-free queue.
+      - Loading a whole preset (or host state) swaps wavetables and LFO shapes;
+        that happens under suspendProcessing(), as in Vital. It's the only point
+        where an audio block can be skipped, and only during a load. */
+class FluxProcessor final : public SynthBase, public juce::AudioProcessor, public ValueBridge::Listener
 {
 public:
     FluxProcessor();
     ~FluxProcessor() override;
 
     //==========================================================================
+    // SynthBase
+    SynthGuiInterface* getGuiInterface() override { return nullptr; }
+    void beginChangeGesture (const std::string& name) override;
+    void endChangeGesture (const std::string& name) override;
+    void setValueNotifyHost (const std::string& name, vital::mono_float value) override;
+    const juce::CriticalSection& getCriticalSection() override { return getCallbackLock(); }
+    void pauseProcessing (bool pause) override { suspendProcessing (pause); }
+
+    //==========================================================================
+    // AudioProcessor
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override {}
     bool isBusesLayoutSupported (const BusesLayout&) const override;
@@ -32,118 +50,71 @@ public:
     bool acceptsMidi() const override  { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 2.0; }
+    bool supportsMPE() const override  { return true; }
+    double getTailLengthSeconds() const override { return 0.0; }
 
     int getNumPrograms() override    { return 1; }
     int getCurrentProgram() override { return 0; }
     void setCurrentProgram (int) override {}
-    const juce::String getProgramName (int) override { return {}; }
+    const juce::String getProgramName (int) override { return meta.name; }
     void changeProgramName (int, const juce::String&) override {}
 
     void getStateInformation (juce::MemoryBlock&) override;
     void setStateInformation (const void*, int) override;
+    juce::AudioProcessorParameter* getBypassParameter() const override { return bypassParameter; }
+
+    // ValueBridge::Listener (host automation)
+    void parameterChanged (std::string name, vital::mono_float value) override;
 
     //==========================================================================
-    // Message-thread API
-    juce::AudioProcessorValueTreeState apvts;
-    flux::ModulationMatrix modMatrix;
+    // Message-thread API for the editor
 
-    flux::Patch capturePatch() const;
-    void applyPatch (const flux::Patch&);
+    /** Current engine value of a control (lock-free read). */
+    float getControlValue (const std::string& name);
 
-    void setWavetable (int osc, flux::WavetableData::Ptr);
-    flux::WavetableData::Ptr getWavetable (int osc) const;
-    void setSample (flux::SampleData::Ptr);
-    flux::SampleData::Ptr getSample() const;
+    /** Sets a control from the UI and tells the host. */
+    void setControlFromUi (const std::string& name, float value);
 
-    const flux::LfoShapeData& getLfoShape (int lfo) const { return lfoShapes[(size_t) lfo]; }
-    void setLfoShape (int lfo, const flux::LfoShapeData&);
+    /** Loads .flux, .vital or .fxp (or a legacy Flux 1 .flux). */
+    bool loadPresetFile (const juce::File&, juce::String& error);
 
-    flux::EffectsChain::Order getFxOrder() const;
-    void setFxOrder (const flux::EffectsChain::Order&);
+    /** Loads a complete Vital-format state plus Flux metadata. */
+    bool loadState (const json& state, const flux::PresetMeta& meta, juce::String& error);
 
-    juce::String presetName = "Init", presetAuthor, presetCategory, presetDescription;
-    juce::StringArray presetTags;
-    std::array<juce::String, flux::numMacros> macroNames { "Macro 1", "Macro 2", "Macro 3", "Macro 4" };
-    juce::File presetFile;   // file the current preset came from (for prev / next)
+    /** Saves the current sound as .flux (Vital state + Flux metadata). */
+    bool savePresetFile (const juce::File&, const flux::PresetMeta& meta);
 
-    /** Bumped whenever a whole patch was applied (UI refresh). */
-    std::atomic<int> patchVersion { 0 };
-    /** Bumped when routings / shapes / tables / FX order change. */
-    std::atomic<int> structureVersion { 0 };
+    /** The whole sound as Vital-format JSON (what .flux stores under "vital"). */
+    json captureState();
 
-    /** Plays a note from the UI (keyboard / preview). */
-    void addUiNote (int note, bool on);
+    flux::PresetMeta meta;     // metadata of the current preset
+    juce::File presetFile;     // file it came from (for prev / next), may be empty
+    juce::StringArray lastImportLog;
 
-    //==========================================================================
-    // Audio -> UI feedback (written by the audio thread)
-    struct UiState
-    {
-        std::atomic<float> wtPos[flux::numOscs] {};
-        std::atomic<float> envValue[flux::numEnvs] {};
-        std::atomic<int>   envStage[flux::numEnvs] {};
-        std::atomic<float> lfoValue[flux::numLfos] {};
-        std::atomic<float> lfoPhase[flux::numLfos] {};
-        std::atomic<float> rndValue[flux::numRandoms] {};
-        std::atomic<int>   activeVoices { 0 };
-        std::atomic<float> outputPeak { 0 };
-        std::atomic<bool>  voiceActive { false };
-        std::unique_ptr<std::atomic<float>[]> modulatedNorm;   // per parameter, -1 if unmodulated
-    } ui;
+    /** Bumped after every preset / state load (the UI refreshes everything). */
+    std::atomic<int> stateVersion { 0 };
 
-    double getHostBpm() const noexcept { return hostBpm.load(); }
+    /** processBlock load (0..1 of the real-time budget), smoothed. */
+    float getCpuLoad() const noexcept { return cpuLoad.load(); }
+
+    /** Engine modulation sources / destinations (names as used in presets). */
+    std::vector<std::string> getModulationSourceNames();
+    std::vector<std::string> getModulationDestinationNames();
+
+    /** Replaces an oscillator's wavetable (frames of 2048 samples). */
+    void setOscillatorWavetable (int osc, const json& wavetableJson);
+
+    /** Renders `seconds` of audio offline with the given notes (tests). */
+    juce::AudioBuffer<float> renderNotes (const std::vector<int>& notes, double seconds, double sampleRate, double releaseAfter);
 
 private:
-    void timerCallback() override;
-    void rebuildModTable();
-    void updateLut (int lfo);
-    void handleMidi (const juce::MidiMessage&);
-    void updateClock (int numSamples);
+    void loadDefaultPreset();
 
-    // Parameters
-    std::vector<std::atomic<float>*> rawParams;
-    std::vector<float> paramValues, paramNorm, fxValues, fxValuesR, fxNorm;
+    ValueBridge* bypassParameter = nullptr;
+    std::map<std::string, ValueBridge*> bridgeLookup;
 
-    // Message-thread state
-    std::array<flux::LfoShapeData, flux::numLfos> lfoShapes;
-    std::array<flux::WavetableData::Ptr, flux::numOscs> tables;
-    flux::SampleData::Ptr sample;
-    std::vector<flux::WavetableData::Ptr> retiredTables;
-    std::vector<flux::SampleData::Ptr> retiredSamples;
-    std::array<std::atomic<int>, flux::numFxTypes> fxOrder;
-
-    // Hand-over (guarded by exchangeLock)
-    juce::SpinLock exchangeLock;
-    flux::ModTable pendingModTable;
-    bool modTableDirty = true;
-    std::array<flux::LfoShapeData::Lut, flux::numLfos> pendingLuts {};
-    bool lutsDirty = true;
-    std::array<flux::WavetableData::Ptr, flux::numOscs> pendingTables;
-    flux::SampleData::Ptr pendingSample;
-    bool tablesDirty = true;
-
-    // Audio-thread copies
-    flux::ModTable audioModTable;
-    std::array<flux::LfoShapeData::Lut, flux::numLfos> audioLuts {};
-    std::array<flux::WavetableData::Ptr, flux::numOscs> audioTables;
-    flux::SampleData::Ptr audioSample;
-
-    // Engine
-    flux::VoiceManager voices;
-    flux::EffectsChain effects;
-    flux::CycleFFT fft;
-    flux::SynthContext ctx;
-    juce::AudioBuffer<float> synthBuffer;
-    juce::SmoothedValue<float> masterGain;
-
-    std::atomic<double> hostBpm { 120.0 };
-    double ppqPosition = 0.0;
-    bool hostPlaying = false;
-    double freeLfoPhase[flux::numLfos] {};
-
-    float modWheel = 0, pitchWheel = 0, channelPressure = 0;
-
-    juce::MidiMessageCollector uiNotes;
+    double lastSecondsTime = 0.0;
+    std::atomic<float> cpuLoad { 0.0f };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (FluxProcessor)
 };

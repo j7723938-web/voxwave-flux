@@ -1,473 +1,348 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
-#include "DSP/FactoryWavetables.h"
+#include "Presets/PresetLibrary.h"
 
-using namespace flux;
+#include "load_save.h"
+#include "sound_engine.h"
+#include "sample_source.h"
 
-namespace
-{
-    constexpr auto stateMagic = "FLUXz1";
-}
-
-//==============================================================================
 FluxProcessor::FluxProcessor()
-    : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts (*this, nullptr, "FLUX", reg().createLayout())
+    : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true))
 {
-    const auto& R = reg();
-    for (const auto& d : R.defs())
-        rawParams.push_back (apvts.getRawParameterValue (d.id));
-
-    const auto n = (size_t) R.size();
-    paramValues.assign (n, 0.0f);
-    paramNorm.assign (n, 0.0f);
-    fxValues.assign (n, 0.0f);
-    fxValuesR.assign (n, 0.0f);
-    fxNorm.assign (n, 0.0f);
-
-    ui.modulatedNorm = std::make_unique<std::atomic<float>[]> (n);
-    for (size_t i = 0; i < n; ++i)
-        ui.modulatedNorm[i] = -1.0f;
-
-    for (auto& t : tables)
-        t = defaultWavetable();
-    pendingTables = tables;
-
-    for (int l = 0; l < numLfos; ++l)
+    // One host parameter per engine control, as in Vital's plugin
+    const int numParams = vital::Parameters::getNumParameters();
+    for (int i = 0; i < numParams; ++i)
     {
-        lfoShapes[(size_t) l] = LfoShapeData::forShape (1);
-        lfoShapes[(size_t) l].render (pendingLuts[(size_t) l]);
+        const auto* d = vital::Parameters::getDetails (i);
+        if (controls_.count (d->name) == 0)
+            continue;
+
+        auto* bridge = new ValueBridge (d->name, controls_[d->name]);
+        bridge->setListener (this);
+        bridgeLookup[d->name] = bridge;
+        addParameter (bridge);
     }
 
-    const auto order = EffectsChain::defaultOrder();
-    for (int i = 0; i < numFxTypes; ++i)
-        fxOrder[(size_t) i] = order[(size_t) i];
-
-    modMatrix.onChange = [this]
-    {
-        rebuildModTable();
-        ++structureVersion;
-    };
-    rebuildModTable();
-
-    startTimerHz (2);
+    bypassParameter = bridgeLookup["bypass"];
+    loadDefaultPreset();
 }
 
 FluxProcessor::~FluxProcessor()
 {
-    stopTimer();
+    midi_manager_ = nullptr;
+    keyboard_state_ = nullptr;
 }
 
+void FluxProcessor::loadDefaultPreset()
+{
+    juce::String error;
+
+    for (const auto& entry : flux::PresetLibrary::factoryPresets())
+        if (entry.name == "Init")
+            if (flux::PresetLibrary::loadEntry (*this, entry, error))
+                return;
+
+    // Engine defaults
+    meta = {};
+    stateVersion++;
+}
+
+//==============================================================================
+void FluxProcessor::beginChangeGesture (const std::string& name)
+{
+    if (auto it = bridgeLookup.find (name); it != bridgeLookup.end())
+        it->second->beginChangeGesture();
+}
+
+void FluxProcessor::endChangeGesture (const std::string& name)
+{
+    if (auto it = bridgeLookup.find (name); it != bridgeLookup.end())
+        it->second->endChangeGesture();
+}
+
+void FluxProcessor::setValueNotifyHost (const std::string& name, vital::mono_float value)
+{
+    if (auto it = bridgeLookup.find (name); it != bridgeLookup.end())
+        it->second->setValueNotifyHost (it->second->convertToPluginValue (value));
+}
+
+void FluxProcessor::parameterChanged (std::string name, vital::mono_float value)
+{
+    valueChangedExternal (name, value);
+}
+
+float FluxProcessor::getControlValue (const std::string& name)
+{
+    const auto it = controls_.find (name);
+    return it != controls_.end() ? it->second->value() : 0.0f;
+}
+
+void FluxProcessor::setControlFromUi (const std::string& name, float value)
+{
+    if (controls_.count (name) == 0)
+        return;
+
+    const auto& d = vital::Parameters::getDetails (name);
+    value = juce::jlimit (d.min, d.max, value);
+    if (d.value_scale == vital::ValueDetails::kIndexed)
+        value = std::round (value);
+
+    valueChangedInternal (name, value);
+}
+
+//==============================================================================
 bool FluxProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
-    const auto out = layouts.getMainOutputChannelSet();
-    return out == juce::AudioChannelSet::stereo() || out == juce::AudioChannelSet::mono();
+    return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
 }
 
-void FluxProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+void FluxProcessor::prepareToPlay (double sampleRate, int)
 {
-    voices.prepare (sampleRate, reg().size());
-    effects.prepare (sampleRate, samplesPerBlock);
-    synthBuffer.setSize (2, juce::jmax (1, samplesPerBlock), false, true, true);
-    masterGain.reset (sampleRate, 0.03);
-    masterGain.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (rawParams[(size_t) reg().voice (vMasterVolume)]->load(), -60.0f));
-    uiNotes.reset (sampleRate);
-    ctx.sampleRate = sampleRate;
-    ctx.fft = &fft;
-}
-
-//==============================================================================
-void FluxProcessor::rebuildModTable()
-{
-    ModTable table;
-    table.build (modMatrix.getRoutings());
-    const juce::SpinLock::ScopedLockType lock (exchangeLock);
-    pendingModTable = table;
-    modTableDirty = true;
-}
-
-void FluxProcessor::updateLut (int lfo)
-{
-    LfoShapeData::Lut lut;
-    lfoShapes[(size_t) lfo].render (lut);
-    const juce::SpinLock::ScopedLockType lock (exchangeLock);
-    pendingLuts[(size_t) lfo] = lut;
-    lutsDirty = true;
-}
-
-void FluxProcessor::setLfoShape (int lfo, const LfoShapeData& shape)
-{
-    lfoShapes[(size_t) lfo] = shape;
-    lfoShapes[(size_t) lfo].sanitise();
-    updateLut (lfo);
-    ++structureVersion;
-}
-
-void FluxProcessor::setWavetable (int osc, WavetableData::Ptr table)
-{
-    if (table == nullptr)
-        return;
-    {
-        const juce::SpinLock::ScopedLockType lock (exchangeLock);
-        retiredTables.push_back (tables[(size_t) osc]);
-        tables[(size_t) osc] = table;
-        pendingTables = tables;
-        tablesDirty = true;
-    }
-    ++structureVersion;
-}
-
-WavetableData::Ptr FluxProcessor::getWavetable (int osc) const { return tables[(size_t) osc]; }
-
-void FluxProcessor::setSample (SampleData::Ptr s)
-{
-    {
-        const juce::SpinLock::ScopedLockType lock (exchangeLock);
-        retiredSamples.push_back (sample);
-        sample = s;
-        pendingSample = s;
-        tablesDirty = true;
-    }
-    ++structureVersion;
-}
-
-SampleData::Ptr FluxProcessor::getSample() const { return sample; }
-
-EffectsChain::Order FluxProcessor::getFxOrder() const
-{
-    EffectsChain::Order o;
-    for (int i = 0; i < numFxTypes; ++i)
-        o[(size_t) i] = fxOrder[(size_t) i].load();
-    return o;
-}
-
-void FluxProcessor::setFxOrder (const EffectsChain::Order& o)
-{
-    for (int i = 0; i < numFxTypes; ++i)
-        fxOrder[(size_t) i] = o[(size_t) i];
-    ++structureVersion;
-}
-
-void FluxProcessor::timerCallback()
-{
-    // Free tables / samples the audio thread no longer holds
-    const juce::SpinLock::ScopedLockType lock (exchangeLock);
-    retiredTables.erase (std::remove_if (retiredTables.begin(), retiredTables.end(),
-                                         [] (const WavetableData::Ptr& p) { return p == nullptr || p.use_count() == 1; }),
-                         retiredTables.end());
-    retiredSamples.erase (std::remove_if (retiredSamples.begin(), retiredSamples.end(),
-                                          [] (const SampleData::Ptr& p) { return p == nullptr || p.use_count() == 1; }),
-                          retiredSamples.end());
-}
-
-void FluxProcessor::addUiNote (int note, bool on)
-{
-    auto m = on ? juce::MidiMessage::noteOn (1, note, (juce::uint8) 100) : juce::MidiMessage::noteOff (1, note);
-    m.setTimeStamp (juce::Time::getMillisecondCounterHiRes() * 0.001);
-    uiNotes.addMessageToQueue (m);
-}
-
-//==============================================================================
-void FluxProcessor::updateClock (int numSamples)
-{
-    const auto& R = reg();
-    double bpm = 120.0;
-    hostPlaying = false;
-
-    if (auto* ph = getPlayHead())
-        if (const auto pos = ph->getPosition())
-        {
-            if (const auto b = pos->getBpm()) bpm = juce::jlimit (20.0, 999.0, *b);
-            if (const auto ppq = pos->getPpqPosition()) ppqPosition = *ppq;
-            hostPlaying = pos->getIsPlaying();
-        }
-    hostBpm = bpm;
-
-    const double sr = getSampleRate() > 0 ? getSampleRate() : 44100.0;
-    for (int l = 0; l < numLfos; ++l)
-    {
-        const int sync = (int) std::lround (paramValues[(size_t) R.lfo (l, lfoSync)]);
-        const int div = (int) std::lround (paramValues[(size_t) R.lfo (l, lfoDivision)]);
-        const double beats = divisionBeats (div, juce::jmax (1, sync));
-        const double cycle = sync == 0 ? 1.0 / juce::jmax (0.001f, paramValues[(size_t) R.lfo (l, lfoRate)]) : beats * 60.0 / bpm;
-        ctx.lfoCycleSeconds[l] = beats * 60.0 / bpm;
-
-        if (hostPlaying && sync != 0)
-            freeLfoPhase[l] = ppqPosition / beats;
-        else
-            freeLfoPhase[l] += numSamples / (sr * juce::jmax (0.0005, cycle));
-        if (freeLfoPhase[l] > 1.0e6) freeLfoPhase[l] = std::fmod (freeLfoPhase[l], 1.0);
-        ctx.lfoGlobalPhase[l] = freeLfoPhase[l];
-    }
-
-    for (int r = 0; r < numRandoms; ++r)
-    {
-        const int sync = (int) std::lround (paramValues[(size_t) R.rnd (r, rndSync)]);
-        const int div = (int) std::lround (paramValues[(size_t) R.rnd (r, rndDivision)]);
-        ctx.rndCycleSeconds[r] = divisionBeats (div, juce::jmax (1, sync)) * 60.0 / bpm;
-    }
-}
-
-void FluxProcessor::handleMidi (const juce::MidiMessage& m)
-{
-    if (m.isNoteOn())
-        voices.noteOn (m.getNoteNumber(), m.getFloatVelocity(), ctx);
-    else if (m.isNoteOff())
-        voices.noteOff (m.getNoteNumber(), ctx);
-    else if (m.isController())
-    {
-        switch (m.getControllerNumber())
-        {
-            case 1:   modWheel = (float) m.getControllerValue() / 127.0f; break;
-            case 64:  voices.setSustain (m.getControllerValue() >= 64); break;
-            case 120: voices.killAll(); break;
-            case 123: voices.allNotesOff(); break;
-            default: break;
-        }
-    }
-    else if (m.isPitchWheel())
-        pitchWheel = juce::jlimit (-1.0f, 1.0f, (float) (m.getPitchWheelValue() - 8192) / 8192.0f);
-    else if (m.isChannelPressure())
-        channelPressure = (float) m.getChannelPressureValue() / 127.0f;
-    else if (m.isAftertouch())
-        voices.polyPressure (m.getNoteNumber(), (float) m.getAfterTouchValue() / 127.0f);
-    else if (m.isAllNotesOff() || m.isAllSoundOff())
-        voices.allNotesOff();
-
-    ctx.modWheel = modWheel;
-    ctx.pitchWheel = pitchWheel;
-    ctx.channelPressure = channelPressure;
+    engine_->setSampleRate ((int) sampleRate);
+    engine_->updateAllModulationSwitches();
+    midi_manager_->setSampleRate (sampleRate);
 }
 
 void FluxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
+    // No locks here: controls are plain values, modulation changes come through
+    // SynthBase's lock-free queue (processModulationChanges).
     juce::ScopedNoDenormals noDenormals;
-    const auto& R = reg();
-    const int numSamples = buffer.getNumSamples();
-    const int numParams = R.size();
+    const auto start = juce::Time::getHighResolutionTicks();
 
-    // 1. Pick up changes from the message thread (never blocks)
+    if (bypassParameter != nullptr && bypassParameter->getValue() >= 0.5f)
     {
-        const juce::SpinLock::ScopedTryLockType lock (exchangeLock);
-        if (lock.isLocked())
+        buffer.clear();
+        return;
+    }
+
+    const int totalSamples = buffer.getNumSamples();
+    const int numChannels = getTotalNumOutputChannels();
+
+    if (auto* playHead = getPlayHead())
+    {
+        if (const auto position = playHead->getPosition())
         {
-            if (modTableDirty) { audioModTable = pendingModTable; modTableDirty = false; }
-            if (lutsDirty)     { audioLuts = pendingLuts; lutsDirty = false; }
-            if (tablesDirty)   { audioTables = pendingTables; audioSample = pendingSample; tablesDirty = false; }
+            if (const auto bpm = position->getBpm())
+            {
+                engine_->setBpm ((float) *bpm);
+
+                if (position->getIsPlaying())
+                    if (const auto ppq = position->getPpqPosition())
+                        lastSecondsTime = *ppq / (*bpm / 60.0);
+            }
         }
     }
 
-    // 2. Parameter snapshot
-    for (int i = 0; i < numParams; ++i)
+    processModulationChanges();
+    if (totalSamples > 0)
+        processKeyboardEvents (midi, totalSamples);
+
+    const double sampleTime = 1.0 / AudioProcessor::getSampleRate();
+    for (int offset = 0; offset < totalSamples;)
     {
-        const float v = rawParams[(size_t) i]->load (std::memory_order_relaxed);
-        paramValues[(size_t) i] = v;
-        paramNorm[(size_t) i] = R[i].normalise (v);
+        const int numSamples = std::min (totalSamples - offset, vital::kMaxBufferSize);
+
+        engine_->correctToTime (lastSecondsTime);
+        processMidi (midi, offset, offset + numSamples);
+        processAudio (&buffer, numChannels, numSamples, offset);
+
+        lastSecondsTime += numSamples * sampleTime;
+        offset += numSamples;
     }
 
-    updateClock (numSamples);
-
-    ctx.params = paramValues.data();
-    ctx.paramsNorm = paramNorm.data();
-    ctx.modTable = &audioModTable;
-    for (int o = 0; o < numOscs; ++o) ctx.tables[o] = audioTables[(size_t) o].get();
-    ctx.sample = audioSample.get();
-    for (int l = 0; l < numLfos; ++l) ctx.luts[l] = &audioLuts[(size_t) l];
-    ctx.modWheel = modWheel;
-    ctx.pitchWheel = pitchWheel;
-    ctx.channelPressure = channelPressure;
-
-    // 3. MIDI (host + on-screen keyboard), sample-accurate
-    uiNotes.removeNextBlockOfMessages (midi, numSamples);
-
-    if (synthBuffer.getNumSamples() < numSamples)
-        synthBuffer.setSize (2, numSamples, false, true, true);
-    synthBuffer.clear (0, numSamples);
-    float* L = synthBuffer.getWritePointer (0);
-    float* Rr = synthBuffer.getWritePointer (1);
-
-    int pos = 0;
-    for (const auto meta : midi)
+    // Load meter for the status bar (relaxed atomic, no allocation)
+    if (totalSamples > 0)
     {
-        const int t = juce::jlimit (0, numSamples, meta.samplePosition);
-        if (t > pos)
-        {
-            voices.render (L + pos, Rr + pos, t - pos, ctx);
-            pos = t;
-        }
-        handleMidi (meta.getMessage());
+        const double used = juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - start);
+        const double budget = totalSamples / AudioProcessor::getSampleRate();
+        const auto load = (float) (used / budget);
+        cpuLoad.store (cpuLoad.load (std::memory_order_relaxed) * 0.95f + load * 0.05f, std::memory_order_relaxed);
     }
-    if (pos < numSamples)
-        voices.render (L + pos, Rr + pos, numSamples - pos, ctx);
-    midi.clear();
-
-    // 4. Global modulation of FX parameters and master volume (newest voice's sources)
-    const auto* newest = voices.getNewestVoice();
-    float gl[numModSources] {}, gr[numModSources] {};
-    if (newest != nullptr)
-    {
-        std::copy (newest->getSourcesL(), newest->getSourcesL() + numModSources, gl);
-        std::copy (newest->getSourcesR(), newest->getSourcesR() + numModSources, gr);
-    }
-    for (int m = 0; m < numMacros; ++m)
-        gl[srcMacro1 + m] = gr[srcMacro1 + m] = paramValues[(size_t) R.macro (m)];
-    gl[srcModWheel] = gr[srcModWheel] = modWheel;
-    gl[srcPitchWheel] = gr[srcPitchWheel] = pitchWheel;
-
-    std::copy (paramValues.begin(), paramValues.end(), fxValues.begin());
-    std::copy (paramNorm.begin(), paramNorm.end(), fxNorm.begin());
-    const int mv = R.voice (vMasterVolume);
-    if (audioModTable.numTargets > 0)
-    {
-        audioModTable.apply (paramNorm.data(), gl, gr, fxValues.data(), fxValuesR.data(), fxNorm.data(), R.fxFirst(), numParams);
-        audioModTable.apply (paramNorm.data(), gl, gr, fxValues.data(), fxValuesR.data(), fxNorm.data(), mv, mv + 1);
-    }
-
-    // 5. Effects
-    effects.process (L, Rr, numSamples, fxValues.data(), getFxOrder(), hostBpm.load());
-
-    // 6. Output
-    masterGain.setTargetValue (juce::Decibels::decibelsToGain (fxValues[(size_t) mv], -59.9f));
-    float peak = 0.0f, guard = 0.0f;
-    for (int i = 0; i < numSamples; ++i)
-    {
-        const float g = masterGain.getNextValue();
-        L[i] *= g;
-        Rr[i] *= g;
-        peak = juce::jmax (peak, std::abs (L[i]), std::abs (Rr[i]));
-        guard += L[i] + Rr[i];
-    }
-
-    // Safety net: never let NaN / Inf reach the host, and never let it stick in the
-    // effect or voice state.
-    if (! std::isfinite (guard) || peak > 64.0f)
-    {
-        juce::FloatVectorOperations::clear (L, numSamples);
-        juce::FloatVectorOperations::clear (Rr, numSamples);
-        effects.reset();
-        voices.killAll();
-        peak = 0.0f;
-    }
-
-    const int outChannels = buffer.getNumChannels();
-    if (outChannels >= 2)
-    {
-        buffer.copyFrom (0, 0, L, numSamples);
-        buffer.copyFrom (1, 0, Rr, numSamples);
-        for (int c = 2; c < outChannels; ++c)
-            buffer.clear (c, 0, numSamples);
-    }
-    else if (outChannels == 1)
-    {
-        buffer.copyFrom (0, 0, L, numSamples, 0.5f);
-        buffer.addFrom (0, 0, Rr, numSamples, 0.5f);
-    }
-
-    // 7. UI feedback
-    ui.outputPeak = juce::jmax (peak, ui.outputPeak.load() * 0.9f);
-    ui.activeVoices = voices.getNumActiveVoices();
-    ui.voiceActive = newest != nullptr;
-    for (int i = 0; i < numParams; ++i)
-        ui.modulatedNorm[(size_t) i].store (-1.0f, std::memory_order_relaxed);
-    for (int t = 0; t < audioModTable.numTargets; ++t)
-    {
-        const int p = audioModTable.targets[(size_t) t];
-        const float v = (p >= R.fxFirst() || p == mv) ? fxNorm[(size_t) p]
-                                                       : (newest != nullptr ? newest->getModulatedNorm()[p] : paramNorm[(size_t) p]);
-        ui.modulatedNorm[(size_t) p].store (v, std::memory_order_relaxed);
-    }
-    for (int o = 0; o < numOscs; ++o)
-        ui.wtPos[o] = newest != nullptr ? newest->getWtPosition (o) : -1.0f;
-    for (int e = 0; e < numEnvs; ++e)
-    {
-        ui.envValue[e] = newest != nullptr ? newest->getEnvelope (e).getValue() : 0.0f;
-        ui.envStage[e] = newest != nullptr ? (int) newest->getEnvelope (e).getStage() : 0;
-    }
-    for (int l = 0; l < numLfos; ++l)
-    {
-        ui.lfoValue[l] = newest != nullptr ? gl[srcLfo1 + l] : -1.0f;
-        ui.lfoPhase[l] = newest != nullptr ? (float) (newest->getLfoPhase (l) - std::floor (newest->getLfoPhase (l))) : -1.0f;
-    }
-    for (int r = 0; r < numRandoms; ++r)
-        ui.rndValue[r] = newest != nullptr ? gl[srcRnd1 + r] : -1.0f;
 }
 
 //==============================================================================
-Patch FluxProcessor::capturePatch() const
+std::vector<std::string> FluxProcessor::getModulationSourceNames()
 {
-    auto p = Patch::init();
-    const auto& R = reg();
-    for (int i = 0; i < R.size(); ++i)
-        p.values[(size_t) i] = rawParams[(size_t) i]->load();
-    p.tables = tables;
-    p.sample = sample;
-    p.mods = modMatrix.getRoutings();
-    p.lfoShapes = lfoShapes;
-    p.fxOrder = getFxOrder();
-    p.name = presetName;
-    p.author = presetAuthor;
-    p.category = presetCategory;
-    p.description = presetDescription;
-    p.tags = presetTags;
-    p.macroNames = macroNames;
-    return p;
+    std::vector<std::string> names;
+    for (auto& s : engine_->getModulationSources())
+        names.push_back (s.first);
+    return names;
 }
 
-void FluxProcessor::applyPatch (const Patch& p)
+std::vector<std::string> FluxProcessor::getModulationDestinationNames()
 {
-    const auto& R = reg();
-    for (int i = 0; i < R.size(); ++i)
-        if (auto* param = apvts.getParameter (R[i].id))
-            param->setValueNotifyingHost (R[i].normalise (p.values[(size_t) i]));
-
-    for (int o = 0; o < numOscs; ++o)
-        setWavetable (o, p.tables[(size_t) o] != nullptr ? p.tables[(size_t) o] : defaultWavetable());
-    setSample (p.sample);
-    modMatrix.setRoutings (p.mods);
-    for (int l = 0; l < numLfos; ++l)
-        setLfoShape (l, p.lfoShapes[(size_t) l]);
-    setFxOrder (p.fxOrder);
-
-    presetName = p.name;
-    presetAuthor = p.author;
-    presetCategory = p.category;
-    presetDescription = p.description;
-    presetTags = p.tags;
-    macroNames = p.macroNames;
-    ++patchVersion;
+    std::set<std::string> names;
+    for (auto& d : engine_->getMonoModulationDestinations())
+        names.insert (d.first);
+    for (auto& d : engine_->getPolyModulationDestinations())
+        names.insert (d.first);
+    return { names.begin(), names.end() };
 }
 
-void FluxProcessor::getStateInformation (juce::MemoryBlock& destData)
+void FluxProcessor::setOscillatorWavetable (int osc, const json& wavetableJson)
 {
-    auto patch = capturePatch();
-    auto json = FluxPreset::toString (patch);
-
-    juce::MemoryOutputStream out (destData, false);
-    out.writeString (stateMagic);
-    out.writeString (presetFile.getFullPathName());
-    {
-        juce::GZIPCompressorOutputStream zip (out, 6);
-        zip.writeString (json);
-    }
-}
-
-void FluxProcessor::setStateInformation (const void* data, int sizeInBytes)
-{
-    juce::MemoryInputStream in (data, (size_t) sizeInBytes, false);
-    if (in.readString() != stateMagic)
+    auto* creator = getWavetableCreator (osc);
+    if (creator == nullptr)
         return;
 
-    const auto file = in.readString();
-    juce::GZIPDecompressorInputStream zip (in);
-    const auto json = zip.readString();
+    // Same as a preset load: the audio callback pauses while the table is swapped.
+    pauseProcessing (true);
+    creator->jsonToState (wavetableJson);
+    creator->render();
+    pauseProcessing (false);
+}
 
-    Patch patch;
-    juce::String error;
-    if (FluxPreset::fromString (json, patch, error))
+//==============================================================================
+json FluxProcessor::captureState()
+{
+    json data = LoadSave::stateToJson (this, getCallbackLock());
+    data["tuning"] = getTuning()->stateToJson();
+    data["preset_name"] = meta.name.toStdString();
+    data["author"] = meta.author.toStdString();
+    data["comments"] = meta.description.toStdString();
+    data["preset_style"] = meta.category.toStdString();
+    return data;
+}
+
+bool FluxProcessor::loadState (const json& original, const flux::PresetMeta& newMeta, juce::String& error)
+{
+    try
     {
-        applyPatch (patch);
-        presetFile = juce::File::isAbsolutePath (file) ? juce::File (file) : juce::File();
+        // Converted presets (Serum, Flux 1) carry no sample: keep the engine's current one
+        json state = original;
+        if (state.count ("settings") && state["settings"].is_object() && ! state["settings"].count ("sample"))
+            if (auto* sample = getSample())
+                state["settings"]["sample"] = sample->stateToJson();
+
+        if (! loadFromJson (state))
+        {
+            error = "This preset was made with a newer engine version.";
+            return false;
+        }
+
+        if (state.count ("tuning"))
+            getTuning()->jsonToState (state["tuning"]);
     }
+    catch (const std::exception& e)
+    {
+        error = juce::String ("The preset data is damaged: ") + e.what();
+        return false;
+    }
+
+    meta = newMeta;
+    setPresetName (meta.name);
+    setAuthor (meta.author);
+    setComments (meta.description);
+    setStyle (meta.category);
+    stateVersion++;
+    updateHostDisplay (ChangeDetails().withParameterInfoChanged (true));
+    return true;
+}
+
+bool FluxProcessor::loadPresetFile (const juce::File& file, juce::String& error)
+{
+    flux::LoadedPreset loaded;
+    if (! flux::PresetLibrary::readFile (file, loaded, error))
+        return false;
+
+    if (! loadState (loaded.state, loaded.meta, error))
+        return false;
+
+    presetFile = file;
+    lastImportLog = loaded.importLog;
+    return true;
+}
+
+bool FluxProcessor::savePresetFile (const juce::File& file, const flux::PresetMeta& newMeta)
+{
+    meta = newMeta;
+    setPresetName (meta.name);
+    const auto ok = flux::PresetLibrary::writeFluxFile (file, captureState(), meta);
+    if (ok)
+        presetFile = file;
+    return ok;
+}
+
+//==============================================================================
+void FluxProcessor::getStateInformation (juce::MemoryBlock& dest)
+{
+    json data;
+    data["format"] = "VoxWave Flux";
+    data["vital"] = captureState();
+    data["flux"] = json::parse (juce::JSON::toString (meta.toVar(), true).toStdString());
+    data["preset_file"] = presetFile.getFullPathName().toStdString();
+
+    const auto text = data.dump();
+    juce::MemoryOutputStream stream (dest, false);
+    stream.writeString (text);
+}
+
+void FluxProcessor::setStateInformation (const void* data, int size)
+{
+    juce::MemoryInputStream stream (data, (size_t) size, false);
+    const auto text = stream.readEntireStreamAsString();
+
+    try
+    {
+        json parsed = json::parse (text.toStdString());
+        flux::PresetMeta m;
+        json state = parsed;
+
+        if (parsed.count ("vital"))
+        {
+            state = parsed["vital"];
+            if (parsed.count ("flux"))
+                m = flux::PresetMeta::fromVar (juce::JSON::parse (juce::String (parsed["flux"].dump())));
+            if (parsed.count ("preset_file"))
+                presetFile = juce::File (juce::String (parsed["preset_file"].get<std::string>()));
+        }
+        else if (state.count ("preset_name"))
+        {
+            m.name = juce::String (state["preset_name"].get<std::string>());
+        }
+
+        juce::String error;
+        loadState (state, m, error);
+    }
+    catch (const std::exception&)
+    {
+        // Not a Flux 2 state (e.g. a Flux 1 session): keep the current sound.
+    }
+}
+
+//==============================================================================
+juce::AudioBuffer<float> FluxProcessor::renderNotes (const std::vector<int>& notes, double seconds,
+                                                     double sampleRate, double releaseAfter)
+{
+    setRateAndBufferSizeDetails (sampleRate, 512);
+    prepareToPlay (sampleRate, 512);
+
+    const int total = (int) (seconds * sampleRate);
+    const int releaseSample = (int) (releaseAfter * sampleRate);
+    juce::AudioBuffer<float> out (2, total);
+    juce::AudioBuffer<float> block (2, 512);
+
+    for (int pos = 0; pos < total; pos += 512)
+    {
+        const int n = std::min (512, total - pos);
+        block.setSize (2, n, false, false, true);
+        block.clear();
+
+        juce::MidiBuffer midi;
+        if (pos == 0)
+            for (auto note : notes)
+                midi.addEvent (juce::MidiMessage::noteOn (1, note, (juce::uint8) 100), 0);
+        if (releaseSample >= pos && releaseSample < pos + n)
+            for (auto note : notes)
+                midi.addEvent (juce::MidiMessage::noteOff (1, note), releaseSample - pos);
+
+        processBlock (block, midi);
+        for (int c = 0; c < 2; ++c)
+            out.copyFrom (c, pos, block, c, 0, n);
+    }
+
+    return out;
 }
 
 juce::AudioProcessorEditor* FluxProcessor::createEditor()

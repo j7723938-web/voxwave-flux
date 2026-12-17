@@ -1,10 +1,10 @@
 cmake_minimum_required(VERSION 3.22)
 
 # Both must be set before project()
-set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "Minimum macOS version")
+set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "Minimum macOS version")
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-project(VoxWaveFlux VERSION 1.0.0 LANGUAGES C CXX)
+project(VoxWaveFlux VERSION 2.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -21,6 +21,36 @@ endif()
 
 add_subdirectory(JUCE EXCLUDE_FROM_ALL)
 
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/modules/voxwave-liquid-glass/voxwave_liquid_glass/voxwave_liquid_glass.h")
+    message(FATAL_ERROR "The Liquid Glass module is missing. Run: git submodule update --init --recursive")
+endif()
+
+# Shared VoxWave Liquid Glass UI (shader-based glass, widgets, theme)
+juce_add_module(${CMAKE_CURRENT_SOURCE_DIR}/modules/voxwave-liquid-glass/voxwave_liquid_glass)
+
+# Synthesis engine: the open-source Vital engine (GPLv3), headless parts only.
+# Compiled as two unity files into the plugin target (it shares the target's JUCE).
+set(VITAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vital")
+file(GLOB VITAL_INCLUDE_DIRS LIST_DIRECTORIES true
+    "${VITAL_DIR}/src/common" "${VITAL_DIR}/src/common/wavetable"
+    "${VITAL_DIR}/src/synthesis/*")
+list(FILTER VITAL_INCLUDE_DIRS EXCLUDE REGEX "\\.cpp$|\\.h$")
+list(APPEND VITAL_INCLUDE_DIRS "${VITAL_DIR}/src/plugin" "${VITAL_DIR}/third_party" "${VITAL_DIR}/shim")
+set(VITAL_SOURCES "${VITAL_DIR}/src/common.cpp" "${VITAL_DIR}/src/synthesis.cpp")
+
+if(MSVC)
+    set(VITAL_FLAGS /fp:fast /W0 /bigobj)
+else()
+    set(VITAL_FLAGS -ffast-math -w)
+endif()
+set_source_files_properties(${VITAL_SOURCES} PROPERTIES COMPILE_OPTIONS "${VITAL_FLAGS}")
+
+function(flux_use_vital target)
+    target_include_directories(${target} PRIVATE ${VITAL_INCLUDE_DIRS})
+    target_compile_definitions(${target} PRIVATE HEADLESS=1 NO_AUTH=1)
+    target_sources(${target} PRIVATE ${VITAL_SOURCES})
+endfunction()
+
 set(VOXWAVE_FORMATS VST3)
 if(APPLE)
     list(APPEND VOXWAVE_FORMATS AU)
@@ -33,32 +63,28 @@ juce_add_binary_data(FluxFactoryData
     NAMESPACE FluxFactoryData
     SOURCES ${FLUX_FACTORY_PRESETS})
 
-set(FLUX_DSP_SOURCES
+set(FLUX_CORE_SOURCES
+    Source/PluginProcessor.cpp
     Source/Params.cpp
     Source/DSP/WavetableData.cpp
     Source/DSP/FactoryWavetables.cpp
-    Source/DSP/WavetableOscillator.cpp
-    Source/DSP/NoiseEngine.cpp
-    Source/DSP/FilterEngine.cpp
     Source/DSP/LFOEngine.cpp
+    Source/DSP/NoiseEngine.cpp
     Source/DSP/ModulationMatrix.cpp
-    Source/DSP/EffectsChain.cpp
-    Source/DSP/VoiceManager.cpp
     Source/Presets/FluxPreset.cpp
-    Source/Presets/VitalPresetLoader.cpp
     Source/Presets/SerumPresetLoader.cpp
+    Source/Presets/VitalConvert.cpp
     Source/Presets/PresetLibrary.cpp)
 
 set(FLUX_UI_SOURCES
     Source/PluginEditor.cpp
-    Source/UI/Widgets.cpp
-    Source/UI/WavetableDisplay.cpp
-    Source/UI/OscillatorPanel.cpp
-    Source/UI/FilterPanel.cpp
-    Source/UI/ModulatorPanels.cpp
-    Source/UI/ModMatrixPanel.cpp
-    Source/UI/EffectsPanel.cpp
-    Source/UI/PresetBrowser.cpp)
+    Source/UI/EngineControls.cpp
+    Source/UI/WavetableView.cpp
+    Source/UI/EnvelopeView.cpp
+    Source/UI/LfoView.cpp
+    Source/UI/Panels.cpp
+    Source/UI/ModMatrix.cpp
+    Source/UI/EffectsRack.cpp)
 
 juce_add_plugin(VoxWaveFlux
     PRODUCT_NAME "VoxWave Flux"
@@ -74,9 +100,9 @@ juce_add_plugin(VoxWaveFlux
     AU_MAIN_TYPE kAudioUnitType_MusicDevice)
 
 target_sources(VoxWaveFlux PRIVATE
-    Source/PluginProcessor.cpp
-    ${FLUX_DSP_SOURCES}
+    ${FLUX_CORE_SOURCES}
     ${FLUX_UI_SOURCES})
+flux_use_vital(VoxWaveFlux)
 
 target_compile_definitions(VoxWaveFlux PUBLIC
     JUCE_WEB_BROWSER=0
@@ -88,6 +114,7 @@ target_link_libraries(VoxWaveFlux
         FluxFactoryData
         juce::juce_audio_utils
         juce::juce_dsp
+        voxwave_liquid_glass
     PUBLIC
         juce::juce_recommended_config_flags
         juce::juce_recommended_lto_flags
@@ -100,9 +127,9 @@ if(VOXWAVE_BUILD_TESTS)
 
     target_sources(VoxWaveFluxTests PRIVATE
         Tests/FluxTests.cpp
-        Source/PluginProcessor.cpp
-        ${FLUX_DSP_SOURCES}
+        ${FLUX_CORE_SOURCES}
         ${FLUX_UI_SOURCES})
+    flux_use_vital(VoxWaveFluxTests)
 
     target_compile_definitions(VoxWaveFluxTests PRIVATE
         JucePlugin_Name="VoxWave Flux"
@@ -116,6 +143,7 @@ if(VOXWAVE_BUILD_TESTS)
             FluxFactoryData
             juce::juce_audio_utils
             juce::juce_dsp
+            voxwave_liquid_glass
         PUBLIC
             juce::juce_recommended_config_flags
             juce::juce_recommended_warning_flags)
