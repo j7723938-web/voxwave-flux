@@ -516,6 +516,8 @@ void FluxView::filesDropped (const juce::StringArray& files, int, int)
 FluxEditor::FluxEditor (FluxProcessor& p)
     : AudioProcessorEditor (p), view (p)
 {
+    // Classic VoxWave look: glass drawn with gradients, no OpenGL shader
+    VoxWaveLookAndFeel::shaderGlass = false;
     setOpaque (false);
     addAndMakeVisible (view);
 

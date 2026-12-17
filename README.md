@@ -1,9 +1,9 @@
 # VoxWave Flux
 
 Wavetable synthesizer plugin (VST3 / AU) in the VoxWave family. Version 2 runs on the
-open-source **Vital synthesis engine** (GPLv3) and has a shader-based **Liquid Glass**
-interface shared with VoxWave Glue and VoxWave Master. Accent `#FF2D55`, dark mode by
-default, light mode as an option.
+open-source **Vital synthesis engine** (GPLv3) and uses the classic VoxWave glass look
+of VoxWave Glue and VoxWave Master. Accent `#FF2D55`, dark mode by default, light mode
+as an option.
 
 ## What's new in 2.0
 
@@ -11,9 +11,8 @@ default, light mode as an option.
   (see [third_party/vital/PATCHES.md](third_party/vital/PATCHES.md)). `.vital` presets
   are loaded by the engine's own state loader, with no parameter mapping in between,
   so they sound the same as in Vital.
-- **Interface**: Liquid Glass (real-time refraction, chromatic dispersion, specular
-  highlights, depth shadows) rendered on the GPU with OpenGL; the knobs, panels,
-  buttons and menus are glass.
+- **Interface**: the classic VoxWave look (glass panels and knobs drawn with
+  gradients and shadows, no OpenGL), from the shared voxwave-liquid-glass module.
 - **Layout**: three oscillator panels, a large central wavetable display, two filters
   with a response curve, a draggable DAHDSR envelope, an LFO shape editor, a modulation
   matrix table and a collapsible effects rack; the preset menu is sorted by category.
