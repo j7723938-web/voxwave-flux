@@ -48,6 +48,11 @@ set_source_files_properties(${VITAL_SOURCES} PROPERTIES COMPILE_OPTIONS "${VITAL
 function(flux_use_vital target)
     target_include_directories(${target} PRIVATE ${VITAL_INCLUDE_DIRS})
     target_compile_definitions(${target} PRIVATE HEADLESS=1 NO_AUTH=1)
+    if(MSVC)
+        # MSVC never defines __SSE2__ (x64 always has it), and juce_dsp.h defines it empty,
+        # which breaks the engine's "#elif __SSE2__". A value set here wins over both.
+        target_compile_definitions(${target} PRIVATE __SSE2__=1)
+    endif()
     target_sources(${target} PRIVATE ${VITAL_SOURCES})
 endfunction()
 
