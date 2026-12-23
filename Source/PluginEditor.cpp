@@ -678,8 +678,9 @@ void FluxView::openWaveEditor (int osc)
     if (waveEditor != nullptr)
         return;
     waveEditor = std::make_unique<WaveEditor> (ctx, osc);
-    waveEditor->onClose = [this] { juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<FluxView> (this)]
-                                                                     { if (safe != nullptr) safe->closeWaveEditor(); }); };
+    juce::Component::SafePointer<FluxView> safe (this);
+    waveEditor->onClose = [safe] { juce::MessageManager::callAsync ([safe]
+                                                                    { if (safe != nullptr) safe->closeWaveEditor(); }); };
     addAndMakeVisible (*waveEditor);
     waveEditor->setBounds (contentArea);
     showPage (page);

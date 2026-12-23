@@ -584,7 +584,9 @@ namespace
             editor.convertToPoints();
 
         Player player (proc);
-        player.startThread (juce::Thread::Priority::high);
+        // Realtime scheduling like a host's audio thread, so a busy machine
+        // (e.g. a compile running) does not count as the edits blocking audio.
+        player.startRealtimeThread (juce::Thread::RealtimeOptions{}.withApproximateAudioProcessingTime (512, 48000.0));
         juce::Thread::sleep (200);
         player.longest = 0.0;
 
