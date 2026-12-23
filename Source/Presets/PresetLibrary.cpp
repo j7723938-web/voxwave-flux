@@ -1,6 +1,7 @@
 #include "PresetLibrary.h"
 #include "FluxPreset.h"
-#include "SerumPresetLoader.h"
+#include "SerumToVital.h"
+#include <mutex>
 #include "VitalConvert.h"
 #include "../PluginProcessor.h"
 #include "FluxFactoryData.h"
@@ -88,6 +89,28 @@ const juce::StringArray& PresetLibrary::categories()
 }
 
 juce::String PresetLibrary::wildcard() { return "*.flux;*.vital;*.fxp"; }
+
+namespace
+{
+    std::mutex serumFolderLock;
+    juce::File serumFolderOverride;
+}
+
+void PresetLibrary::setSerumDataFolder (const juce::File& folder)
+{
+    const std::lock_guard<std::mutex> guard (serumFolderLock);
+    serumFolderOverride = folder;
+}
+
+juce::File PresetLibrary::serumDataFolder()
+{
+    {
+        const std::lock_guard<std::mutex> guard (serumFolderLock);
+        if (serumFolderOverride.isDirectory())
+            return serumFolderOverride;
+    }
+    return SerumToVital::findDataFolder();
+}
 
 //==============================================================================
 PresetMeta PresetLibrary::readMeta (const juce::String& text)
@@ -249,18 +272,26 @@ bool PresetLibrary::readFile (const juce::File& file, LoadedPreset& out, juce::S
         return false;
     }
 
-    // Serum (binary)
+    // Serum 1 (binary .fxp), translated straight into an engine state
+    if (file.hasFileExtension ("SerumPreset"))
+    {
+        error = "Serum 2 presets (.SerumPreset) can't be imported yet. Use the Serum 1 (.fxp) version of the preset.";
+        return false;
+    }
     {
         juce::FileInputStream in (file);
         char head[4] {};
         if (file.hasFileExtension ("fxp") || (in.openedOk() && in.read (head, 4) == 4 && std::memcmp (head, "CcnK", 4) == 0))
         {
-            Patch patch;
-            if (! SerumPresetLoader::load (file, patch, error))
+            SerumToVital::Result result;
+            if (! SerumToVital::convertFile (file, serumDataFolder(), result, error))
                 return false;
-            if (patch.name.isEmpty() || patch.name == "Init")
-                patch.name = file.getFileNameWithoutExtension();
-            return fromPatch (patch, out);
+            out.state = std::move (result.state);
+            out.meta = result.meta;
+            if (out.meta.name.isEmpty() || out.meta.name == "Init")
+                out.meta.name = file.getFileNameWithoutExtension();
+            out.importLog = result.notes;
+            return true;
         }
     }
 

@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.22)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "Minimum macOS version")
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-project(VoxWaveFlux VERSION 2.0.1 LANGUAGES C CXX)
+project(VoxWaveFlux VERSION 2.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -20,13 +20,6 @@ if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
 endif()
 
 add_subdirectory(JUCE EXCLUDE_FROM_ALL)
-
-if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/modules/voxwave-liquid-glass/voxwave_liquid_glass/voxwave_liquid_glass.h")
-    message(FATAL_ERROR "The Liquid Glass module is missing. Run: git submodule update --init --recursive")
-endif()
-
-# Shared VoxWave Liquid Glass UI (shader-based glass, widgets, theme)
-juce_add_module(${CMAKE_CURRENT_SOURCE_DIR}/modules/voxwave-liquid-glass/voxwave_liquid_glass)
 
 # Synthesis engine: the open-source Vital engine (GPLv3), headless parts only.
 # Compiled as two unity files into the plugin target (it shares the target's JUCE).
@@ -77,19 +70,17 @@ set(FLUX_CORE_SOURCES
     Source/DSP/NoiseEngine.cpp
     Source/DSP/ModulationMatrix.cpp
     Source/Presets/FluxPreset.cpp
-    Source/Presets/SerumPresetLoader.cpp
+    Source/Presets/SerumToVital.cpp
     Source/Presets/VitalConvert.cpp
     Source/Presets/PresetLibrary.cpp)
 
 set(FLUX_UI_SOURCES
     Source/PluginEditor.cpp
-    Source/UI/EngineControls.cpp
-    Source/UI/WavetableView.cpp
-    Source/UI/EnvelopeView.cpp
-    Source/UI/LfoView.cpp
-    Source/UI/Panels.cpp
-    Source/UI/ModMatrix.cpp
-    Source/UI/EffectsRack.cpp)
+    Source/UI/Controls.cpp
+    Source/UI/Curves.cpp
+    Source/UI/SynthPage.cpp
+    Source/UI/EffectsPage.cpp
+    Source/UI/WaveEditor.cpp)
 
 juce_add_plugin(VoxWaveFlux
     PRODUCT_NAME "VoxWave Flux"
@@ -119,7 +110,6 @@ target_link_libraries(VoxWaveFlux
         FluxFactoryData
         juce::juce_audio_utils
         juce::juce_dsp
-        voxwave_liquid_glass
     PUBLIC
         juce::juce_recommended_config_flags
         juce::juce_recommended_lto_flags
@@ -140,6 +130,7 @@ if(VOXWAVE_BUILD_TESTS)
         JucePlugin_Name="VoxWave Flux"
         JucePlugin_VersionString="${PROJECT_VERSION}"
         JUCE_MODAL_LOOPS_PERMITTED=1
+        FLUX_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0)
 
@@ -148,8 +139,7 @@ if(VOXWAVE_BUILD_TESTS)
             FluxFactoryData
             juce::juce_audio_utils
             juce::juce_dsp
-            voxwave_liquid_glass
-        PUBLIC
+            PUBLIC
             juce::juce_recommended_config_flags
             juce::juce_recommended_warning_flags)
 endif()

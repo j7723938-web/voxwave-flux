@@ -2,6 +2,3 @@
 	path = JUCE
 	url = https://github.com/juce-framework/JUCE.git
 	shallow = true
-[submodule "modules/voxwave-liquid-glass"]
-	path = modules/voxwave-liquid-glass
-	url = https://github.com/j7723938-web/voxwave-liquid-glass.git

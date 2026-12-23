@@ -5,6 +5,9 @@
 #include "load_save.h"
 #include "sound_engine.h"
 #include "sample_source.h"
+#include "wavetable_creator.h"
+#include "wavetable_group.h"
+#include "wavetable.h"
 
 FluxProcessor::FluxProcessor()
     : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true))
@@ -191,6 +194,61 @@ void FluxProcessor::setOscillatorWavetable (int osc, const json& wavetableJson)
     creator->jsonToState (wavetableJson);
     creator->render();
     pauseProcessing (false);
+}
+
+void FluxProcessor::renderOscillatorWavetable (int osc)
+{
+    auto* creator = getWavetableCreator (osc);
+    if (creator == nullptr)
+        return;
+
+    // Same frame count: the frames are rewritten in place, the audio keeps
+    // running (as in Vital's editor). A new frame count reallocates the table,
+    // so the audio callback pauses for that one render.
+    int lastFrame = 0;
+    for (int i = 0; i < creator->numGroups(); ++i)
+        lastFrame = juce::jmax (lastFrame, creator->getGroup (i)->getLastKeyframePosition());
+    auto* table = getWavetable (osc);
+    const bool resize = table == nullptr || table->numFrames() != lastFrame + 1;
+
+    if (resize)
+        pauseProcessing (true);
+    creator->render();
+    if (resize)
+        pauseProcessing (false);
+}
+
+bool FluxProcessor::loadSampleFile (const juce::File& file, juce::String& error)
+{
+    juce::AudioFormatManager formats;
+    formats.registerBasicFormats();
+    std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
+    if (reader == nullptr)
+    {
+        error = "Could not read " + file.getFileName();
+        return false;
+    }
+    // The engine keeps samples up to ~10 s
+    const int length = (int) juce::jmin<juce::int64> (reader->lengthInSamples, (juce::int64) (reader->sampleRate * 10.0));
+    if (length <= 0)
+    {
+        error = file.getFileName() + " is empty";
+        return false;
+    }
+    juce::AudioBuffer<float> audio ((int) juce::jmin (2u, reader->numChannels), length);
+    reader->read (&audio, 0, length, 0, true, audio.getNumChannels() > 1);
+
+    auto* sample = getSample();
+    if (sample == nullptr)
+        return false;
+    pauseProcessing (true);
+    if (audio.getNumChannels() > 1)
+        sample->loadSample (audio.getReadPointer (0), audio.getReadPointer (1), length, (int) reader->sampleRate);
+    else
+        sample->loadSample (audio.getReadPointer (0), length, (int) reader->sampleRate);
+    sample->setName (file.getFileNameWithoutExtension().toStdString());
+    pauseProcessing (false);
+    return true;
 }
 
 //==============================================================================

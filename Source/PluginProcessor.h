@@ -104,6 +104,14 @@ public:
     /** Replaces an oscillator's wavetable (frames of 2048 samples). */
     void setOscillatorWavetable (int osc, const json& wavetableJson);
 
+    /** Re-renders an oscillator's wavetable after its WavetableCreator was edited
+        in place (wave editor). No audio pause: the engine's wavetable swaps its
+        frame data itself, as in Vital's own editor. */
+    void renderOscillatorWavetable (int osc);
+
+    /** Loads an audio file into the noise / sample oscillator. */
+    bool loadSampleFile (const juce::File&, juce::String& error);
+
     /** Renders `seconds` of audio offline with the given notes (tests). */
     juce::AudioBuffer<float> renderNotes (const std::vector<int>& notes, double seconds, double sampleRate, double releaseAfter);
 

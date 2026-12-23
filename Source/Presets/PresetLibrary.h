@@ -58,5 +58,10 @@ namespace PresetLibrary
     PresetMeta readMeta (const juce::String& text);
 
     juce::String wildcard();   // "*.flux;*.vital;*.fxp"
+
+    /** Serum's data folder (Tables/, Noises/) used when importing .fxp presets:
+        the folder chosen by the user, else the usual install location. */
+    juce::File serumDataFolder();
+    void setSerumDataFolder (const juce::File&);
 }
 }
